@@ -2,7 +2,7 @@ module github.com/aws/aws-xray-daemon
 
 go 1.26.0
 
-toolchain go1.26.10
+toolchain go1.26.12
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.38.0
@@ -15,8 +15,8 @@ require (
 	github.com/cihub/seelog v0.0.0-20170130134532-f561c5e57575
 	github.com/shirou/gopsutil v2.19.10+incompatible
 	github.com/stretchr/testify v1.4.0
-	golang.org/x/net v0.62.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/net v0.64.0
+	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v2 v2.2.8
 )
 
@@ -33,5 +33,5 @@ require (
 	github.com/go-ole/go-ole v1.2.4 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/stretchr/objx v0.1.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
