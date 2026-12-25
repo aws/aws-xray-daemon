@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -29,6 +30,11 @@ import (
 const service = "xray"
 const connHeader = "Connection"
 
+// canceledProxyError is the error text that the HTTP reverse proxy writes when
+// the caller closed its connection before the request completed. It is not a
+// daemon failure: the SDK timed out or went away and will retry.
+const canceledProxyError = "context canceled"
+
 // forbiddenBody is the response body returned for a request the proxy refuses to
 // sign and forward.
 const forbiddenBody = `{"message":"The X-Ray daemon proxy only forwards the GetSamplingRules and GetSamplingTargets operations."}`
@@ -47,6 +53,44 @@ const forbiddenBody = `{"message":"The X-Ray daemon proxy only forwards the GetS
 var allowedOperations = map[string]struct{}{
 	"/GetSamplingRules": {}, // GetSamplingRules
 	"/SamplingTargets":  {}, // GetSamplingTargets
+}
+
+// proxyErrorLogWriter filters the lines that the reverse proxy writes to its
+// ErrorLog. A line caused by a canceled caller is passed to debugf (the daemon
+// log at debug level) and is not written to out. Every other line is written
+// to out unchanged, like the default reverse proxy logger does.
+type proxyErrorLogWriter struct {
+	out    io.Writer
+	debugf func(string, ...interface{})
+	buf    []byte
+}
+
+func (w *proxyErrorLogWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		line := string(w.buf[:i])
+		w.buf = w.buf[i+1:]
+		if isCanceledProxyError(line) {
+			if w.debugf != nil {
+				w.debugf("HTTP Proxy server: %s", line)
+			}
+			continue
+		}
+		if _, err := w.out.Write(append([]byte(line), '\n')); err != nil {
+			return len(p), err
+		}
+	}
+}
+
+// isCanceledProxyError reports whether a reverse proxy log line is the expected
+// error from a caller that closed its connection. A wrapped error keeps the
+// standard error text at the end of the line.
+func isCanceledProxyError(line string) bool {
+	return strings.HasSuffix(strings.TrimSpace(line), canceledProxyError)
 }
 
 // Server represents HTTP server.
@@ -136,6 +180,12 @@ func NewServer(cfg *cfg.Config, awsCfg aws.Config) (*Server, error) {
 	// Reverse proxy handler
 	handler := &httputil.ReverseProxy{
 		Transport: transport,
+
+		// A caller that disconnects makes the reverse proxy log
+		// "http: proxy error: context canceled". Nothing failed on the daemon
+		// side, so send that line to the debug log and keep other errors on
+		// stderr.
+		ErrorLog: stdlog.New(&proxyErrorLogWriter{out: os.Stderr, debugf: log.Debugf}, "", stdlog.LstdFlags),
 
 		// Handler for modifying and forwarding requests
 		Director: func(req *http.Request) {
@@ -268,18 +318,18 @@ func getServiceEndpoint(awsCfg *aws.Config) (string, error) {
 			return ep.URL, nil
 		}
 	}
-	
+
 	if awsCfg.BaseEndpoint != nil && *awsCfg.BaseEndpoint != "" {
 		return *awsCfg.BaseEndpoint, nil
 	}
-	
+
 	if awsCfg.Region == "" {
 		return "", errors.New("unable to generate endpoint from region with empty value")
 	}
-	
+
 	// Generate X-Ray endpoint based on region partition
 	var endpoint string
-	
+
 	// Handle special partitions
 	if strings.HasPrefix(awsCfg.Region, "cn-") {
 		// China regions
@@ -294,6 +344,6 @@ func getServiceEndpoint(awsCfg *aws.Config) (string, error) {
 		// Standard AWS regions (including GovCloud)
 		endpoint = fmt.Sprintf("https://xray.%s.%s", awsCfg.Region, conn.DomainSuffixAWS)
 	}
-	
+
 	return endpoint, nil
 }

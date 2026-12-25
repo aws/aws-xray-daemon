@@ -1,9 +1,13 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"io/ioutil"
+	stdlog "log"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -192,7 +196,7 @@ func TestEndpoint2(t *testing.T) {
 // Error received when no endpoint and region value present in awsCfg instance
 func TestEndpoint3(t *testing.T) {
 	awsCfg := aws.Config{
-	// No endpoint and region value
+		// No endpoint and region value
 	}
 	result, err := getServiceEndpoint(&awsCfg)
 	assert.Equal(t, "", result, "Endpoint cannot be created")
@@ -283,4 +287,105 @@ func TestEndpoint11(t *testing.T) {
 	result, err := getServiceEndpoint(&awsCfg)
 	assert.Equal(t, e, result, "creating endpoint for ISO-B region")
 	assert.Nil(t, err)
+}
+
+// A caller that disconnects is logged at debug level, not written to stderr.
+func TestProxyErrorLogWriterSilencesCanceledCallers(t *testing.T) {
+	var out, debug bytes.Buffer
+	w := &proxyErrorLogWriter{
+		out:    &out,
+		debugf: func(format string, args ...interface{}) { debug.WriteString(fmt.Sprintf(format, args...) + "\n") },
+	}
+
+	line := "2021/09/24 22:22:54 http: proxy error: context canceled\n"
+	n, err := w.Write([]byte(line))
+	assert.Nil(t, err)
+	assert.Equal(t, len(line), n)
+	assert.Empty(t, out.String())
+	assert.Contains(t, debug.String(), "http: proxy error: context canceled")
+
+	// A wrapped error ends with the same standard text and is silenced too.
+	_, err = w.Write([]byte("2021/09/24 22:22:54 http: proxy error: Post \"https://xray.us-east-1.amazonaws.com/\": context canceled\n"))
+	assert.Nil(t, err)
+	assert.Empty(t, out.String())
+}
+
+// Other errors keep the default reverse proxy behavior and reach stderr.
+func TestProxyErrorLogWriterKeepsOtherErrors(t *testing.T) {
+	var out bytes.Buffer
+	var debugCalled bool
+	w := &proxyErrorLogWriter{
+		out:    &out,
+		debugf: func(string, ...interface{}) { debugCalled = true },
+	}
+
+	line := "2021/09/24 22:22:54 http: proxy error: dial tcp 127.0.0.1:443: connect: connection refused\n"
+	_, err := w.Write([]byte(line))
+	assert.Nil(t, err)
+	assert.Equal(t, line, out.String())
+	assert.False(t, debugCalled)
+}
+
+// A line that arrives in two writes is filtered once complete.
+func TestProxyErrorLogWriterBuffersPartialLines(t *testing.T) {
+	var out bytes.Buffer
+	w := &proxyErrorLogWriter{out: &out}
+
+	_, err := w.Write([]byte("http: proxy error: some "))
+	assert.Nil(t, err)
+	assert.Empty(t, out.String())
+
+	_, err = w.Write([]byte("other error\n"))
+	assert.Nil(t, err)
+	assert.Equal(t, "http: proxy error: some other error\n", out.String())
+}
+
+// The reverse proxy filters a canceled request through the ErrorLog set by
+// NewServer, and a real transport failure still reaches stderr.
+func TestReverseProxyErrorLog(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantEmpty bool
+	}{
+		{name: "canceled caller", err: context.Canceled, wantEmpty: true},
+		{name: "transport failure", err: errors.New("dial tcp: connection refused"), wantEmpty: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			proxy := &httputil.ReverseProxy{
+				Director: func(*http.Request) {},
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return nil, tc.err
+				}),
+				ErrorLog: stdlog.New(&proxyErrorLogWriter{out: &out}, "", 0),
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/GetSamplingRules", nil)
+			proxy.ServeHTTP(httptest.NewRecorder(), req)
+
+			if tc.wantEmpty {
+				assert.Empty(t, out.String())
+			} else {
+				assert.Contains(t, out.String(), "http: proxy error:")
+				assert.Contains(t, out.String(), "connection refused")
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// NewServer installs the filtering error log on the reverse proxy.
+func TestNewServerInstallsFilteringErrorLog(t *testing.T) {
+	s, err := NewServer(cfg.DefaultConfig(), dummyAWSConfig())
+	assert.Nil(t, err)
+
+	proxy := s.Handler.(*operationFilter).proxy.(*httputil.ReverseProxy)
+	_, ok := proxy.ErrorLog.Writer().(*proxyErrorLogWriter)
+	assert.True(t, ok, "reverse proxy ErrorLog must use proxyErrorLogWriter")
 }
